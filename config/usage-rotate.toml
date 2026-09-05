@@ -1,0 +1,6 @@
+# usage-rotate settings
+# relative paths resolve from the directory you run the script in.
+
+log_dir = "var/usage-logs"
+archive_dir = "var/usage-archive"
+keep_archives = 3
