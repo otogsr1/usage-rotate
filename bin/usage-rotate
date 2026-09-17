@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# usage-rotate: monthly rotation and gzip archiving for token usage logs.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+
+# shellcheck source=../lib/common.sh
+. "$ROOT_DIR/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+usage: usage-rotate [options]
+
+  --log-dir DIR       directory holding *.jsonl usage logs (required)
+  --archive-dir DIR   where compressed archives land (default: LOG_DIR/archive)
+  --keep N            archives to keep per month bucket (default: config)
+  --config FILE       config file (default: config/usage-rotate.toml)
+  --dry-run           print the plan, move nothing
+  --help              show this message
+EOF
+}
+
+rotate_one() {
+  local file="$1" bucket="$2" archive_dir="$3"
+  local base target tmp
+  base=$(basename -- "$file")
+  target="$archive_dir/${bucket}__${base}.gz"
+  tmp="$target.part"
+  if ! gzip -c -- "$file" >"$tmp"; then
+    rm -f -- "$tmp"
+    die "gzip failed for $file"
+  fi
+  mv -- "$tmp" "$target"
+  rm -f -- "$file"
+  log_info "archived $base as $(basename -- "$target")"
+}
+
+prune_bucket() {
+  local archive_dir="$1" keep="$2" bucket="$3" listing old
+  listing=$(ls -1t "$archive_dir/${bucket}__"*.gz 2>/dev/null || true)
+  [ -n "$listing" ] || return 0
+  printf '%s\n' "$listing" | tail -n "+$((keep + 1))" | while IFS= read -r old; do
+    [ -n "$old" ] || continue
+    rm -f -- "$old"
+    log_info "pruned $(basename -- "$old")"
+  done
+}
+
+main() {
+  local log_dir="" archive_dir="" keep="" dry_run=0
+  local config="$ROOT_DIR/config/usage-rotate.toml"
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --log-dir) [ "$#" -ge 2 ] || die "--log-dir needs a value"; log_dir="$2"; shift 2 ;;
+      --archive-dir) [ "$#" -ge 2 ] || die "--archive-dir needs a value"; archive_dir="$2"; shift 2 ;;
+      --keep) [ "$#" -ge 2 ] || die "--keep needs a value"; keep="$2"; shift 2 ;;
+      --config) [ "$#" -ge 2 ] || die "--config needs a value"; config="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      --help|-h) usage; return 0 ;;
+      *) usage >&2; die "unknown argument: $1" ;;
+    esac
+  done
+
+  [ -n "$log_dir" ] || { usage >&2; die "--log-dir is required"; }
+  [ -d "$log_dir" ] || die "log dir not found: $log_dir"
+
+  [ -n "$archive_dir" ] || archive_dir="$log_dir/archive"
+  [ -n "$keep" ] || keep=$(config_value "$config" keep_archives 3)
+  case "$keep" in
+    ''|*[!0-9]*) die "keep must be a positive integer, got: $keep" ;;
+  esac
+  [ "$keep" -ge 1 ] || die "keep must be at least 1"
+
+  require_cmd gzip
+  mkdir -p -- "$archive_dir"
+
+  local current bucket file moved=0 seen=""
+  current=$(date +%Y-%m)
+
+  for file in "$log_dir"/*.jsonl; do
+    [ -e "$file" ] || continue
+    bucket=$(month_bucket "$file")
+    if [ "$bucket" = "$current" ]; then
+      log_info "keeping current-month log $(basename -- "$file")"
+      continue
+    fi
+    moved=$((moved + 1))
+    if [ "$dry_run" -eq 1 ]; then
+      log_info "would archive $(basename -- "$file") into bucket $bucket"
+      continue
+    fi
+    rotate_one "$file" "$bucket" "$archive_dir"
+    case " $seen " in
+      *" $bucket "*) ;;
+      *) seen="$seen $bucket"; prune_bucket "$archive_dir" "$keep" "$bucket" ;;
+    esac
+  done
+
+  if [ "$dry_run" -eq 1 ]; then
+    log_info "dry run: $moved file(s) would be archived"
+  else
+    log_info "done: $moved file(s) archived, retention $keep"
+  fi
+}
+
+main "$@"
